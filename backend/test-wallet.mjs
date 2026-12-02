@@ -54,6 +54,7 @@ legacyDb.close();
 let upstreamCalls = 0;
 let lastUpstreamBody;
 let lastImageCall;
+let finishInterruptedResponse;
 const upstream = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -78,6 +79,19 @@ const upstream = createServer(async (req, res) => {
   if (body.input === 'error') {
     res.writeHead(503);
     res.end();
+    return;
+  }
+  if (req.url === '/v1/responses' && body.stream && body.input === 'disconnect after output') {
+    const finish = new Promise(resolve => {
+      finishInterruptedResponse = resolve;
+      res.once('close', resolve);
+    });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"type":"response.output_text.delta","delta":"first chunk"}\n\n');
+    await finish;
+    if (!res.destroyed) {
+      res.end('data: {"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":100}}}\n\n');
+    }
     return;
   }
   if (body.stream) {
@@ -269,6 +283,27 @@ try {
   await start();
   assert.equal((await ok(confirm(a.id, '123456789012'))).repeated, true);
   assert.equal((await account(alice)).balance, '5.898745');
+
+  const interrupted = await api('/v1/responses', alice, { model: 'demo', stream: true, input: 'disconnect after output' });
+  assert.equal(interrupted.status, 200);
+  const interruptedId = interrupted.headers.get('x-request-id');
+  const reader = interrupted.body.getReader();
+  try {
+    const { value } = await reader.read();
+    assert.match(Buffer.from(value).toString(), /first chunk/);
+    await reader.cancel();
+    // Give the client socket close time to reach the gateway before sending terminal usage.
+    await delay(75);
+  } finally {
+    finishInterruptedResponse?.();
+  }
+  const interruptedLog = await wait(async () => (await ok(api('/admin/requests?q=' + interruptedId, admin))).data[0]);
+  assert.equal(interruptedLog.status, 499);
+  assert.equal(interruptedLog.billingState, 'settled');
+  assert.equal(interruptedLog.chargedCny, '0.00075');
+  assert.equal((await account(alice)).balance, '5.897995');
+  await ok(api('/v1/responses', alice, { model: 'demo', input: 'retry after disconnect' }));
+
   async function userApi(path, cookie, body, method) {
     return fetch(base + '/account-api/' + path, {
       method: method || (body ? 'POST' : 'GET'),

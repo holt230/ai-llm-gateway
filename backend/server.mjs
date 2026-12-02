@@ -2,8 +2,9 @@ import { createServer } from 'node:http';
 import { stat, readFile, writeFile, mkdir, appendFile } from 'node:fs/promises';
 import { dirname, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
 import { Readable, Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { finished, pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import pg from 'pg';
@@ -2826,15 +2827,38 @@ function createProxyStreamSanitizer(alias, onPayload) {
   });
 }
 
+async function forwardPrepaidResponsesStream(stream, sanitizer, res, clientSignal, upstreamTimeout) {
+  await pipeline(stream, sanitizer, async (chunks, { signal }) => {
+    const writeSignal = AbortSignal.any([signal, clientSignal, upstreamTimeout]);
+    for await (const chunk of chunks) {
+      // Terminal usage can still arrive after the client has disconnected.
+      if (clientSignal.aborted || res.destroyed) continue;
+      if (res.write(chunk)) continue;
+      try {
+        await once(res, 'drain', { signal: writeSignal });
+      } catch (error) {
+        if (!clientSignal.aborted) throw error;
+      }
+    }
+  });
+  if (!clientSignal.aborted && !res.destroyed) {
+    res.end();
+    await finished(res, { cleanup: true, signal: upstreamTimeout });
+  }
+}
+
 async function handleProxy(req, res, url, auth) {
   const started = Date.now();
   const requestId = req.headers['x-request-id'] || randomUUID();
   const endpointKind = classifyEndpoint(url.pathname);
   const clientAbort = new AbortController();
   const { signal } = clientAbort;
+  let abortUpstreamOnClose;
   const onClose = () => {
     if (!res.writableFinished) {
-      clientAbort.abort(httpError(499, 'Client disconnected.'));
+      const reason = httpError(499, 'Client disconnected.');
+      clientAbort.abort(reason);
+      abortUpstreamOnClose?.abort(reason);
     }
   };
   res.once('close', onClose);
@@ -2973,12 +2997,13 @@ async function handleProxy(req, res, url, auth) {
         }
 
         upstreamTimeout = AbortSignal.timeout(normalizeTimeout(provider.timeoutMs, 120_000));
+        abortUpstreamOnClose = new AbortController();
         const upstream = await fetch(buildUpstreamUrl(provider, url.pathname, url.search), {
           method: req.method,
           headers: buildUpstreamHeaders(req, provider, requestId, { bodyKind: proxyBody.kind }),
           body: proxyBody.buildUpstreamBody(candidate.upstreamModel),
           redirect: 'error',
-          signal: AbortSignal.any([signal, upstreamTimeout])
+          signal: AbortSignal.any([abortUpstreamOnClose.signal, upstreamTimeout])
         });
 
         attempt.status = upstream.status;
@@ -3033,7 +3058,16 @@ async function handleProxy(req, res, url, auth) {
               });
               res.setHeader('x-accel-buffering', 'no');
               res.flushHeaders();
-              await pipeline(stream, sanitizer, res);
+              if (debitId && endpointKind === 'responses') {
+                abortUpstreamOnClose = undefined;
+                await forwardPrepaidResponsesStream(stream, sanitizer, res, signal, upstreamTimeout);
+                if (signal.aborted) {
+                  logEntry.status = 499;
+                  logEntry.error = signal.reason.message;
+                }
+              } else {
+                await pipeline(stream, sanitizer, res);
+              }
             } else {
               await pipeline(stream, res);
             }
@@ -3105,6 +3139,7 @@ async function handleProxy(req, res, url, auth) {
           return;
         }
       } finally {
+        abortUpstreamOnClose = undefined;
         providerRelease();
         attempt.durationMs = Date.now() - attemptStarted;
         attempts.push(attempt);
