@@ -811,9 +811,26 @@ try {
   assert.equal((await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request' })).status, 402);
   assert.equal((await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request', max_output_tokens: 32769 })).status, 400);
   assert.equal((await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request', tools: [{ type: 'web_search' }] })).status, 422);
+  assert.equal((await api('/v1/responses', budgetKey.secret, {
+    model: 'demo',
+    input: 'small request',
+    tools: [{ type: 'namespace', name: 'bad', tools: [{ type: 'web_search' }] }]
+  })).status, 422);
   assert.equal(upstreamCalls, priorCalls);
   assert.equal((await account(budgetKey.secret)).balance, '0.01');
-  await ok(api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request', max_output_tokens: 128 }));
+  await ok(api('/v1/responses', budgetKey.secret, {
+    model: 'demo',
+    input: 'small request',
+    max_output_tokens: 128,
+    tools: [
+      {
+        type: 'namespace',
+        name: 'clock',
+        tools: [{ type: 'function', name: 'sleep', parameters: { type: 'object', properties: { attachment: { type: 'file' } } } }]
+      },
+      { type: 'web_search', external_web_access: false, search_content_types: ['text', 'image'] }
+    ]
+  }));
   assert.equal(lastUpstreamBody.max_output_tokens, 128);
   await wait(async () => (await account(budgetKey.secret)).balance === '0.00925');
   await ok(api('/v1/chat/completions', alice, { model: 'demo', messages: [] }));

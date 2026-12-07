@@ -2034,23 +2034,41 @@ const DEFAULT_PREPAID_OUTPUT_TOKENS = 4096;
 const MAX_PREPAID_OUTPUT_TOKENS = 32768;
 const PREPAID_MEDIA_TYPES = new Set(['image', 'image_url', 'input_image', 'input_audio', 'audio', 'audio_url', 'video', 'input_video',
   'file', 'input_file', 'document']);
+const PREPAID_CLIENT_TOOL_TYPES = new Set(['function', 'custom', 'local_shell', 'shell', 'apply_patch', 'tool_search']);
+const PREPAID_SCHEMA_SKIP_KEYS = new Set(['parameters', 'input_schema', 'schema', 'metadata']);
+
+function prepaidToolAllowed(tool, depth = 0) {
+  if (!tool || typeof tool !== 'object') return false;
+  if (!tool.type || PREPAID_CLIENT_TOOL_TYPES.has(tool.type)) return true;
+  if (tool.type === 'namespace' && depth < 4) {
+    return !tool.tools || (Array.isArray(tool.tools) && tool.tools.every(child => prepaidToolAllowed(child, depth + 1)));
+  }
+  if ((tool.type === 'web_search' || tool.type === 'web_search_preview') && tool.external_web_access === false) {
+    return true;
+  }
+  return false;
+}
 
 function prepaidAdmission(tariff, endpointKind, proxyBody) {
   if (tariff.image) return prepaidBudget(tariff, 0, 0);
   if (proxyBody.kind !== 'json') throw httpError(422, '预付费 Token 接口暂不支持附件上传');
   const body = proxyBody.requestBody;
   if ((Array.isArray(body.modalities) && body.modalities.includes('audio')) || body.audio || accountRequestReferencesSharedResource(body) ||
-    (Array.isArray(body.tools) && body.tools.some(tool => tool?.type && !['function', 'custom'].includes(tool.type)))) {
+    (Array.isArray(body.tools) && body.tools.some(tool => !prepaidToolAllowed(tool)))) {
     throw httpError(422, '预付费暂不支持无法估算用量的托管工具、音频或外部上下文');
   }
-  const queue = [body];
+  const queue = [{ value: body, inSchema: false }];
   let frames = 0;
   while (queue.length) {
-    const value = queue.pop();
+    const { value, inSchema } = queue.pop();
     if (!value || typeof value !== 'object') continue;
-    if (PREPAID_MEDIA_TYPES.has(value.type)) throw httpError(422, '预付费 Token 接口暂不支持图片、音频或文件输入');
+    if (!inSchema && PREPAID_MEDIA_TYPES.has(value.type)) throw httpError(422, '预付费 Token 接口暂不支持图片、音频或文件输入');
     if (!Array.isArray(value)) frames += 1;
-    for (const child of Object.values(value)) if (child && typeof child === 'object') queue.push(child);
+    for (const [key, child] of Object.entries(value)) {
+      if (child && typeof child === 'object') {
+        queue.push({ value: child, inSchema: inSchema || PREPAID_SCHEMA_SKIP_KEYS.has(key) });
+      }
+    }
   }
 
   let output = 0;
