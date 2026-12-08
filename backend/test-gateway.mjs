@@ -649,6 +649,10 @@ try {
   assert.deepEqual(catalog.models.map(model => model.slug), ['gpt-6.2-sol']);
   assert.equal(catalog.models[0].supported_in_api, true);
   assert.equal(catalog.models[0].visibility, 'list');
+  assert.deepEqual(catalog.models[0].input_modalities, ['text']);
+  await json('/admin/models/gpt-6.2-sol', { ...adminOptions, method: 'PUT', body: { supportsImageInput: true } });
+  const visionCatalog = await json('/v1/codex/models', { apiKey: scoped.secret });
+  assert.deepEqual(visionCatalog.models[0].input_modalities, ['text', 'image']);
   assert.ok((await json('/v1/codex/models', adminOptions)).models.some(model => model.slug === 'gpt-6.2-astra'));
   console.log('Model import, collisions-safe aliases and authenticated Codex catalog passed');
   console.log('backend integration tests passed');

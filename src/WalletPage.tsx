@@ -10,6 +10,7 @@ import { writeClipboard } from './clipboard';
 import { AccountPricing } from './WalletPricing';
 import { WalletUsage } from './WalletUsage';
 import { accountRequest } from './account-api';
+import { openSupport } from './Support';
 import { cn } from './components/ui/utils';
 
 type Order = {
@@ -22,6 +23,7 @@ type Order = {
 };
 type Account = {
   balance: string;
+  available?: string;
   orders: Order[];
   charges: { id: string; model: string; created: string; state: string; amount: string | null }[];
 };
@@ -251,8 +253,10 @@ export function WalletAccount({
           <span>
             <Wallet size={18} /> {t('可用余额', 'Available balance')}
           </span>
-          <strong>{account ? '¥' + account.balance : '—'}</strong>
-          <small>{t('账户余额 · 用于模型调用', 'Account balance · Used for model requests')}</small>
+          <strong>{account ? '¥' + (account.available ?? account.balance) : '—'}</strong>
+          <small>{account && account.available !== undefined && account.available !== account.balance
+            ? t(`账面余额 ¥${account.balance}，部分金额正在结算`, `Balance ¥${account.balance}, some funds are reserved`)
+            : t('账户余额 · 用于模型调用', 'Account balance · Used for model requests')}</small>
         </div>
         <div className="wallet-method">
           <div>
@@ -269,8 +273,8 @@ export function WalletAccount({
               ? t('正在查询渠道状态…', 'Checking availability…')
               : ready
                 ? t(
-                    '扫码付款后，预计 1–5 分钟到账。',
-                    'After scanning and paying, expect your balance to update in 1–5 minutes.'
+                    '扫码付款后，收款人核对账单并按实付金额入账。',
+                    'Your balance updates after the recipient verifies your payment.'
                   )
                 : t(
                     '收款方尚未开放此渠道，目前无法付款。',
@@ -423,9 +427,7 @@ export function WalletAccount({
                             <AlertCircle size={14} className="shrink-0 text-amber-600" />
                             <span>{t('关键必填项 · 付款时务必输入订单号', 'Required Field: Must Enter Order Number')}</span>
                           </div>
-                          <span className="text-[10px] font-medium text-amber-700/80">
-                            {t('极速自动入账凭证', 'Auto-credit identifier')}
-                          </span>
+                          <Button type="button" variant="link" size="sm" onClick={() => { setCheckout(false); openSupport(); }}>{t('联系客服', 'Contact support')}</Button>
                         </div>
 
                         <div className="mt-2 flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-background px-3 py-1.5 shadow-xs">
@@ -462,8 +464,8 @@ export function WalletAccount({
 
                         <p className="mt-1.5 mb-0 text-[11px] leading-relaxed text-amber-900/90 font-medium">
                           {t(
-                            '💡 微信扫码进入付款界面后，在必填项「订单号」中输入或粘贴此单号，系统将在 1–5 分钟内自动匹配入账。',
-                            'In WeChat payment, paste this ID into the required "Order Number" field so the system can match and credit automatically.'
+                            '付款时请在微信的「订单号」中粘贴此单号，供收款人核对。',
+                            'In WeChat payment, paste this ID into the required "Order Number" field so the recipient can verify your payment.'
                           )}
                         </p>
                       </div>
@@ -519,10 +521,10 @@ export function WalletAccount({
                           <div className="rounded-lg border border-border/40 bg-card/80 p-2">
                             <div className="flex items-center gap-1.5 font-medium text-foreground">
                               <span className="flex size-4 items-center justify-center rounded-full bg-emerald-500/15 text-[10px] font-bold text-emerald-700">3</span>
-                              <span className="text-[11px]">{t('自动入账', 'Auto Credit')}</span>
+                              <span className="text-[11px]">{t('等待核款', 'Await verification')}</span>
                             </div>
                             <div className="mt-0.5 text-[10px] text-muted-foreground leading-normal">
-                              {t('1–5 分钟自动更新余额', 'Arrives in 1–5 mins')}
+                              {t('核实后更新余额', 'Credited after verification')}
                             </div>
                           </div>
                         </div>

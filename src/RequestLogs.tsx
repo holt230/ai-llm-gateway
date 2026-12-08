@@ -22,6 +22,10 @@ type Entry = {
   usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
   chargedCny?: string | null;
   billingState?: string;
+  billingId?: string;
+  error?: string;
+  disconnectedAt?: string;
+  settlementAt?: string;
   priceVersion?: string;
 };
 type RequestPage = { data: Entry[]; total: number; page: number; limit: number };
@@ -35,7 +39,7 @@ function outputRate(row: Entry, locale: string) {
   return `${rate < 0.1 ? '<0.1' : rate.toLocaleString(locale, { maximumFractionDigits: 1 })} tok/s`;
 }
 
-export function RequestLogs({ base, english, admin = false }: { base: string; english: boolean; admin?: boolean }) {
+export function RequestLogs({ base, english, admin = false, onReview }: { base: string; english: boolean; admin?: boolean; onReview?: (id: string) => void }) {
   const t = (zh: string, en: string) => english ? en : zh;
   const locale = english ? 'en-US' : 'zh-CN';
   const rateLabel = t('平均输出速率', 'Avg. output speed');
@@ -242,7 +246,9 @@ export function RequestLogs({ base, english, admin = false }: { base: string; en
                     {row.chargedCny != null ? (
                       `¥${row.chargedCny}`
                     ) : row.billingState === 'review' ? (
-                      <span className="status-badge testing">{t('待核对', 'Review')}</span>
+                      admin && row.billingId && onReview ?
+                        <Button type="button" size="sm" variant="link" onClick={() => onReview(row.billingId!)}>{t('核对结算', 'Review charge')}</Button> :
+                        <span className="status-badge testing">{t('待核对', 'Review')}</span>
                     ) : row.billingState ? (
                       <span className="status-badge slow">{t('待结算', 'Pending')}</span>
                     ) : (
@@ -295,6 +301,9 @@ export function RequestLogs({ base, english, admin = false }: { base: string; en
           {[
             [t('用户名', 'Username'), admin ? selected.username : undefined],
             [t('接口', 'Endpoint'), selected.endpoint],
+            [t('错误原因', 'Error'), admin ? selected.error : undefined],
+            [t('客户端断开', 'Client disconnected'), selected.disconnectedAt && new Date(selected.disconnectedAt).toLocaleString(locale)],
+            [t('结算处理时间', 'Settlement processed'), selected.settlementAt && new Date(selected.settlementAt).toLocaleString(locale)],
             ['Key ID', selected.apiKeyId],
             [t('账户 ID', 'Account ID'), admin ? selected.accountId : undefined],
             [t('售价版本', 'Price version'), selected.priceVersion]

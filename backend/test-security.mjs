@@ -251,6 +251,15 @@ try {
     }
   });
   assert.equal(oversizedBody.status, 413);
+  const oversizedProxy = await raw('/v1/responses', {
+    apiKey: 'service-test-key', method: 'POST', body: { input: 'x'.repeat(300) }
+  });
+  assert.equal(oversizedProxy.status, 413);
+  const sizeError = await oversizedProxy.json();
+  assert.equal(sizeError.source, 'gateway');
+  assert.equal(sizeError.retryable, false);
+  assert.ok(sizeError.bytes > sizeError.maxBytes);
+  assert.equal(sizeError.request_id, oversizedProxy.headers.get('x-request-id'));
 
   const failedLogin = await raw('/admin/session', {
     method: 'POST',

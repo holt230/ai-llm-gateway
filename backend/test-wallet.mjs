@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CNY_PRICES, parseYuan, usageCharge, yuanString } from './cny-prices.mjs';
+import { openWalletStore } from './manual-wallet.mjs';
 
 assert.equal(
   yuanString(usageCharge(CNY_PRICES['gpt-6.2-sol'], { inputTokens: 272001, outputTokens: 1, cacheReadTokens: 1 }, 0)),
@@ -18,6 +19,41 @@ assert.equal(usageCharge(CNY_PRICES['gpt-image-2'], null, 2), parseYuan('1.00'))
 assert.equal(parseYuan('0.001'), null);
 assert.equal(parseYuan('1e3'), null);
 const temp = await mkdtemp(join(tmpdir(), 'gateway-wallet-'));
+// Upgrade a pending legacy charge, then race two new reservations against one wallet.
+const reservationFile = join(temp, 'reservation-test.db');
+const previous = new DatabaseSync(reservationFile);
+previous.exec(`
+  CREATE TABLE gateway_cny_wallet (space TEXT, owner TEXT, balance BIGINT, closed INTEGER DEFAULT 0, PRIMARY KEY(space,owner));
+  CREATE TABLE gateway_cny_charge (id TEXT PRIMARY KEY, space TEXT, owner TEXT, model TEXT, version TEXT,
+    created TEXT, review_after TEXT, held BIGINT, actual BIGINT, charged BIGINT, state TEXT, detail TEXT);
+  CREATE UNIQUE INDEX gateway_cny_active ON gateway_cny_charge(space,owner) WHERE state IN ('active','review');
+  INSERT INTO gateway_cny_wallet VALUES('default','alice',10000000000,0);
+  INSERT INTO gateway_cny_charge VALUES('legacy','default','alice','demo','old','','',10000000000,NULL,NULL,'review','{"requestId":"old-request"}');
+`);
+previous.close();
+let reservations = await openWalletStore(null, reservationFile);
+try {
+  const reserve = (amount, id) => reservations.begin('alice', 'demo', 1000, 'test', parseYuan(amount), id);
+  assert.equal((await reservations.summary('alice')).available, '0.00');
+  assert.equal((await reservations.reviews())[0].requestId, 'old-request');
+  await assert.rejects(reserve('0.01', 'blocked'), { status: 402 });
+  await reservations.settle('legacy', 0n, { reason: 'verified waiver' }, true);
+  const race = await Promise.allSettled([reserve('0.60', 'first'), reserve('0.60', 'second')]);
+  assert.deepEqual(race.map(r => r.status).sort(), ['fulfilled','rejected']);
+  assert.equal(race.find(r => r.status === 'rejected').reason.funds.availableCny, '0.40');
+  const firstId = race.find(r => r.status === 'fulfilled').value;
+  await reservations.settle(firstId, null, { requestId: 'review-request' });
+  reservations.close();
+  reservations = await openWalletStore(null, reservationFile);
+  const otherId = await reserve('0.40', 'other');
+  // One underestimated request cannot spend a different request's reservation.
+  assert.equal(await reservations.settle(firstId, parseYuan('0.90'), { reason: 'verified' }, true), '0.60');
+  assert.equal(await reservations.settle(firstId, parseYuan('0.90'), { reason: 'duplicate' }, true), '0.60');
+  assert.equal(await reservations.settle(otherId, 0n, {}), '0.00');
+  assert.equal((await reservations.summary('alice')).available, '0.40');
+} finally {
+  reservations.close();
+}
 const token = 'test-only-wechat-shortcut-token-with-at-least-32-characters';
 const legacyToken = 'test-only-previous-alipay-shortcut-token';
 const alipayReceipt = '2026111922001400000000000001';
@@ -76,12 +112,20 @@ const upstream = createServer(async (req, res) => {
   const body = JSON.parse(raw.toString('utf8'));
   upstreamCalls += 1;
   lastUpstreamBody = body;
+  if (body.input === 'slow response headers') await delay(600);
+  if (body.stream && body.input === 'idle stream') {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"type":"response.in_progress","response":{"usage":{"input_tokens":0,"output_tokens":0}}}\n\n');
+    await delay(600);
+    res.end();
+    return;
+  }
   if (body.input === 'error') {
     res.writeHead(503);
     res.end();
     return;
   }
-  if (req.url === '/v1/responses' && body.stream && body.input === 'disconnect after output') {
+  if (body.stream && (body.input === 'disconnect after output' || body.messages?.[0]?.content === 'disconnect after output')) {
     const finish = new Promise(resolve => {
       finishInterruptedResponse = resolve;
       res.once('close', resolve);
@@ -90,7 +134,10 @@ const upstream = createServer(async (req, res) => {
     res.write('data: {"type":"response.output_text.delta","delta":"first chunk"}\n\n');
     await finish;
     if (!res.destroyed) {
-      res.end('data: {"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":100}}}\n\n');
+      const last = req.url === '/v1/responses'
+        ? { type: 'response.completed', response: { usage: { input_tokens: 1000, output_tokens: 100 } } }
+        : { choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100 } };
+      res.end('data: ' + JSON.stringify(last) + '\n\n');
     }
     return;
   }
@@ -271,37 +318,45 @@ try {
   await wait(async () => (await account(alice)).balance === '5.894');
   const streaming = await api('/v1/chat/completions', alice, { model: 'demo', stream: true, messages: [] });
   assert.equal(streaming.status, 200);
-  assert.equal((await api('/v1/responses', alice, { model: 'demo', input: 'hi' })).status, 409);
+  await ok(api('/v1/responses', alice, { model: 'demo', input: 'hi' }));
   await streaming.text();
-  await wait(async () => (await account(alice)).balance === '5.88992');
+  await wait(async () => (await account(alice)).balance === '5.88392');
   assert.equal((await api('/v1/responses', alice, { model: 'demo', input: 'error' })).status, 503);
-  await ok(api('/v1/responses', alice, { model: 'demo', input: 'missing' }));
+  const missingUsage = await api('/v1/responses', alice, { model: 'demo', input: 'missing' });
+  await ok(missingUsage);
   const review = await wait(async () => (await ok(api('/admin/payments/reviews', admin))).data[0]);
-  assert.equal((await api('/v1/responses', alice, { model: 'demo', input: 'hi' })).status, 409);
+  await ok(api('/v1/responses', alice, { model: 'demo', input: 'hi' }));
+  assert.equal(review.requestId, missingUsage.headers.get('x-request-id'));
+  assert.equal((await ok(api('/admin/payments/reviews?id=' + review.id, admin))).data[0].requestId, review.requestId);
   await ok(api('/admin/payments/reviews', admin, { id: review.id, amount: '0', reason: 'Test: no verified usage' }));
   await stop();
   await start();
   assert.equal((await ok(confirm(a.id, '123456789012'))).repeated, true);
-  assert.equal((await account(alice)).balance, '5.88992');
+  assert.equal((await account(alice)).balance, '5.87792');
 
-  const interrupted = await api('/v1/responses', alice, { model: 'demo', stream: true, input: 'disconnect after output' });
-  assert.equal(interrupted.status, 200);
-  const interruptedId = interrupted.headers.get('x-request-id');
-  const reader = interrupted.body.getReader();
-  try {
-    const { value } = await reader.read();
-    assert.match(Buffer.from(value).toString(), /first chunk/);
-    await reader.cancel();
-    // Give the client socket close time to reach the gateway before sending terminal usage.
-    await delay(75);
-  } finally {
-    finishInterruptedResponse?.();
+  for (const [path, input] of [
+    ['/v1/responses', { input: 'disconnect after output' }],
+    ['/v1/chat/completions', { messages: [{ role: 'user', content: 'disconnect after output' }] }]
+  ]) {
+    const interrupted = await api(path, alice, { model: 'demo', stream: true, ...input });
+    assert.equal(interrupted.status, 200);
+    const interruptedId = interrupted.headers.get('x-request-id');
+    const reader = interrupted.body.getReader();
+    try {
+      const { value } = await reader.read();
+      assert.match(Buffer.from(value).toString(), /first chunk/);
+      await reader.cancel();
+      // Give the client socket close time to reach the gateway before sending terminal usage.
+      await delay(75);
+    } finally {
+      finishInterruptedResponse?.();
+    }
+    const interruptedLog = await wait(async () => (await ok(api('/admin/requests?q=' + interruptedId, admin))).data[0]);
+    assert.equal(interruptedLog.status, 499);
+    assert.equal(interruptedLog.billingState, 'settled');
+    assert.equal(interruptedLog.chargedCny, '0.006');
   }
-  const interruptedLog = await wait(async () => (await ok(api('/admin/requests?q=' + interruptedId, admin))).data[0]);
-  assert.equal(interruptedLog.status, 499);
-  assert.equal(interruptedLog.billingState, 'settled');
-  assert.equal(interruptedLog.chargedCny, '0.006');
-  assert.equal((await account(alice)).balance, '5.88392');
+  assert.equal((await account(alice)).balance, '5.86592');
   await ok(api('/v1/responses', alice, { model: 'demo', input: 'retry after disconnect' }));
 
   async function userApi(path, cookie, body, method) {
@@ -457,6 +512,17 @@ try {
       })
     );
   }
+  await configure('providers/tests', { responseHeadersTimeoutMs: 200, streamIdleTimeoutMs: 200 });
+  const slow = await api('/v1/responses', alice, { model: 'demo', input: 'slow response headers' });
+  assert.equal(slow.status, 504);
+  const idle = await api('/v1/responses', alice, { model: 'demo', stream: true, input: 'idle stream' });
+  assert.equal(idle.status, 200);
+  assert.match(await idle.text(), /event: error\ndata: .*upstream_timeout/);
+  const idleLog = await wait(async () => (await ok(api('/admin/requests?q=' + idle.headers.get('x-request-id'), admin))).data[0]);
+  assert.equal(idleLog.billingState, 'review');
+  assert.equal(idleLog.error, 'Upstream stream idle timeout');
+  await ok(api('/admin/payments/reviews', admin, { id: idleLog.billingId, amount: '0', reason: 'Fixture: no final usage' }));
+  await configure('providers/tests', { responseHeadersTimeoutMs: 0, streamIdleTimeoutMs: 0 });
   await configure('providers/alternate', { type: 'mock', name: 'Alternate', modelGroup: '快速' });
   await configure('models/shared-group-demo', {
     provider: 'tests',
@@ -808,7 +874,11 @@ try {
   const budgetOrder = await order(budgetKey.secret);
   await ok(channelApi('confirm', 'POST', admin, { orderId: budgetOrder.id, amount: '0.08', transactionId: '20261120123456789001' }));
   const priorCalls = upstreamCalls;
-  assert.equal((await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request' })).status, 402);
+  const tooExpensive = await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request' });
+  assert.equal(tooExpensive.status, 402);
+  const budgetError = await tooExpensive.json();
+  assert.equal(budgetError.availableCny, '0.08');
+  assert.ok(Number(budgetError.requiredCny) > 0.08);
   assert.equal((await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request', max_output_tokens: 32769 })).status, 400);
   assert.equal((await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request', tools: [{ type: 'web_search' }] })).status, 422);
   assert.equal((await api('/v1/responses', budgetKey.secret, {

@@ -128,7 +128,13 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
       id TEXT PRIMARY KEY, space TEXT NOT NULL, owner TEXT NOT NULL, model TEXT NOT NULL, version TEXT NOT NULL,
       created TEXT NOT NULL, review_after TEXT NOT NULL, held BIGINT NOT NULL, actual BIGINT, charged BIGINT,
       state TEXT NOT NULL, detail TEXT)`);
-    await q(`CREATE UNIQUE INDEX IF NOT EXISTS gateway_cny_active
+    if (pool) {
+      await q('ALTER TABLE gateway_cny_charge ADD COLUMN IF NOT EXISTS reserved BIGINT');
+    } else if (!(await q('PRAGMA table_info(gateway_cny_charge)')).some(column => column.name === 'reserved')) {
+      await q('ALTER TABLE gateway_cny_charge ADD COLUMN reserved BIGINT');
+    }
+    await q('DROP INDEX IF EXISTS gateway_cny_active');
+    await q(`CREATE INDEX IF NOT EXISTS gateway_cny_unsettled_owner
       ON gateway_cny_charge(space,owner) WHERE state IN ('active','review')`);
     await q('CREATE INDEX IF NOT EXISTS gateway_cny_orders_owner ON gateway_cny_order(space,owner,created)');
     await q('CREATE INDEX IF NOT EXISTS gateway_cny_charges_owner ON gateway_cny_charge(space,owner,created)');
@@ -146,6 +152,12 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
     return BigInt(row.balance);
   }
   const orders = 'SELECT id,fen,created,paid,channel FROM gateway_cny_order WHERE space=? AND owner=? AND deleted IS NULL';
+  // The caller holds the wallet row lock. For pre-migration charges, held was the entire reservation.
+  async function reservedFunds(q, owner) {
+    const [row] = await q(`SELECT CAST(COALESCE(SUM(COALESCE(reserved,held)),0) AS TEXT) AS amount
+      FROM gateway_cny_charge WHERE space=? AND owner=? AND state IN ('active','review')`, [space, owner]);
+    return BigInt(row.amount);
+  }
   async function channelState(q, fileConfigured, forUpdate = false, channel = CHECKOUT_CHANNEL) {
     const [row] = await q('SELECT enabled,mime FROM ' + settingsTable(channel) + ' WHERE space=?' + (forUpdate ? lock : ''), [space]);
     const configured = Boolean(row.mime || fileConfigured);
@@ -276,6 +288,7 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
           : orders;
         return {
           balance: yuanString(balance),
+          available: yuanString(balance - await reservedFunds(q, owner)),
           orders: await q(orderSql + ' ORDER BY created DESC LIMIT 30', [space, owner]),
           charges: history.map(({ units, ...row }) => ({ ...row, amount: units === null ? null : yuanString(units) }))
         };
@@ -344,24 +357,18 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
         throw error;
       }
     },
-    async begin(owner, model, deadlineMs, version = PRICE_VERSION, minimum = 0n) {
+    async begin(owner, model, deadlineMs, version = PRICE_VERSION, minimum = 0n, requestId) {
       return transaction(async (q) => {
         const balance = await wallet(q, owner);
-        if (balance <= 0n) throw paymentError(402, '余额不足，请充值！');
-        const [active] = await q(
-          "SELECT state FROM gateway_cny_charge WHERE space=? AND owner=? AND state IN ('active','review')",
-          [space, owner]
-        );
-        if (active)
-          throw paymentError(
-            409,
-            active.state === 'review' ? '有一笔用量待管理员核对' : '该预付费 Key 有请求正在结算，请稍后重试'
-          );
-        if (balance < minimum) throw paymentError(402, '余额不足以覆盖本次预计用量，请减少输入或输出上限，或先充值');
+        const available = balance - await reservedFunds(q, owner);
+        if (available <= 0n || available < minimum) {
+          const funds = { availableCny: yuanString(available), requiredCny: yuanString(minimum) };
+          throw Object.assign(paymentError(402, `可用余额 ¥${funds.availableCny}，本次预计需预留 ¥${funds.requiredCny}。请降低输出上限、等待其他调用结算或充值。`), { funds });
+        }
         const id = randomUUID();
         await q(
-          `INSERT INTO gateway_cny_charge(id,space,owner,model,version,created,review_after,held,state)
-          VALUES(?,?,?,?,?,?,?,?,'active')`,
+          `INSERT INTO gateway_cny_charge(id,space,owner,model,version,created,review_after,held,reserved,detail,state)
+          VALUES(?,?,?,?,?,?,?,?,?,?,'active')`,
           [
             id,
             space,
@@ -370,7 +377,9 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
             version,
             now(),
             new Date(Date.now() + deadlineMs).toISOString(),
-            balance.toString()
+            available.toString(),
+            minimum.toString(),
+            JSON.stringify({ requestId })
           ]
         );
         return id;
@@ -379,7 +388,7 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
     async settle(id, actual, detail, manual = false) {
       return transaction(async (q) => {
         const [charge] = await q(
-          'SELECT owner,state,review_after,detail,CAST(held AS TEXT) AS held,CAST(charged AS TEXT) AS charged FROM gateway_cny_charge WHERE id=? AND space=?' +
+          'SELECT owner,state,review_after,detail,CAST(held AS TEXT) AS held,CAST(COALESCE(reserved,held) AS TEXT) AS reservation,CAST(charged AS TEXT) AS charged FROM gateway_cny_charge WHERE id=? AND space=?' +
             lock,
           [id, space]
         );
@@ -392,7 +401,10 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
           return null;
         }
         const held = BigInt(charge.held);
-        const debit = actual < held ? actual : held;
+        const balance = await wallet(q, charge.owner, true);
+        const spendable = balance - await reservedFunds(q, charge.owner) + BigInt(charge.reservation);
+        const ceiling = held < spendable ? held : spendable;
+        const debit = actual < ceiling ? actual : ceiling;
         await q('UPDATE gateway_cny_wallet SET balance=balance-? WHERE space=? AND owner=?', [
           debit.toString(),
           space,
@@ -415,14 +427,15 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
         return rows.map(({ charged, ...row }) => ({ ...row, chargedCny: charged === null ? null : yuanString(charged) }));
       });
     },
-    reviews() {
-      return transaction((q) =>
-        q(
-          `SELECT id,owner,model,created,detail FROM gateway_cny_charge
-        WHERE space=? AND (state='review' OR (state='active' AND review_after<=?)) ORDER BY created LIMIT 100`,
-          [space, now()]
-        )
-      );
+    reviews(id) {
+      return transaction(async q => {
+        const rows = await q(`SELECT c.id,c.owner,u.username,c.model,c.created,c.detail,CAST(COALESCE(c.reserved,c.held) AS TEXT) AS reservation
+          FROM gateway_cny_charge c LEFT JOIN gateway_user u ON u.space=c.space AND c.owner=('user/' || u.id)
+          WHERE c.space=? AND (c.state='review' OR (c.state='active' AND c.review_after<=?))
+          ${id ? 'AND c.id=?' : ''} ORDER BY c.created LIMIT 100`, [space, now(), ...(id ? [id] : [])]);
+        return rows.map(({ reservation, ...row }) => ({ ...row,
+          reservedCny: yuanString(reservation), requestId: readChargeDetail(row.detail).requestId || null }));
+      });
     },
     close() {
       db?.close();

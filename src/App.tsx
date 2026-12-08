@@ -135,6 +135,8 @@ type Channel = {
   baseUrl?: string;
   apiKeyEnv?: string;
   timeoutMs?: number;
+  responseHeadersTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
   maxConcurrency?: number;
 };
 
@@ -148,6 +150,8 @@ type GatewayProvider = {
   enabled?: boolean;
   apiKeyConfigured?: boolean;
   timeoutMs?: number;
+  responseHeadersTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
   maxConcurrency?: number;
   headers?: Record<string, string>;
 };
@@ -180,11 +184,14 @@ type ChannelFormState = {
   apiKeyConfigured?: boolean;
   apiKeyPreview?: string;
   timeoutMs: string;
+  responseHeadersTimeoutMs: string;
+  streamIdleTimeoutMs: string;
   maxConcurrency: string;
   enabled: boolean;
 };
 
 type GatewayModel = {
+  supportsImageInput?: boolean;
   saasEnabled?: boolean;
   description?: string;
   provider: string;
@@ -1749,6 +1756,8 @@ function mapChannels(providers: Record<string, GatewayProvider>, models: Record<
       baseUrl: provider.baseUrl,
       apiKeyEnv: provider.apiKeyEnv,
       timeoutMs: provider.timeoutMs,
+      responseHeadersTimeoutMs: provider.responseHeadersTimeoutMs,
+      streamIdleTimeoutMs: provider.streamIdleTimeoutMs,
       maxConcurrency: provider.maxConcurrency
     };
   });
@@ -1813,8 +1822,10 @@ function ConsolePage({
 }) {
   const { language, t } = useI18n();
   const [view, setView] = useState<ConsoleView>(getInitialConsoleView);
+  const [reviewId, setReviewId] = useState<string>();
   const [navOpen, setNavOpen] = useState(false);
   const showView = (next: ConsoleView, pushHistory = true) => {
+    setReviewId(undefined);
     setView(next);
     setNavOpen(false);
     if (pushHistory) {
@@ -1829,6 +1840,7 @@ function ConsolePage({
 
   useEffect(() => {
     const onPop = () => {
+      setReviewId(undefined);
       const tab = new URLSearchParams(window.location.search).get('tab') as ConsoleView;
       setView(validConsoleViews.includes(tab) ? tab : 'overview');
     };
@@ -1999,6 +2011,8 @@ function ConsolePage({
         apiKey: type === 'openai-compatible' && apiKey ? apiKey : undefined,
         apiKeyEnv: type === 'openai-compatible' ? apiKeyEnv : undefined,
         timeoutMs: type === 'openai-compatible' ? Number(form.timeoutMs || 120000) : undefined,
+        responseHeadersTimeoutMs: Number(form.responseHeadersTimeoutMs || 0),
+        streamIdleTimeoutMs: Number(form.streamIdleTimeoutMs || 0),
         maxConcurrency: Number(form.maxConcurrency || 0),
         enabled: form.enabled
       }
@@ -2159,8 +2173,8 @@ function ConsolePage({
               onRefresh={async () => { await refreshGateway(true); reloadGroups(); }} onToast={setToast} />
           )} />}
         {view === 'pricing' && <CnyPricingAdmin request={gatewayRequest} t={(chinese, english) => zh ? chinese : english} aliases={models.map(({ alias }) => alias)} />}
-        {view === 'logs' && <RequestLogs base={GATEWAY_BASE_URL} english={!zh} admin />}
-        {view === 'billing' && <BillingView />}
+        {view === 'logs' && <RequestLogs base={GATEWAY_BASE_URL} english={!zh} admin onReview={id => { showView('billing'); setReviewId(id); }} />}
+        {view === 'billing' && <BillingView reviewId={reviewId} />}
         {view === 'profile' && <ProfileView user={user} onChangePassword={changePassword} />}
       </main>
       {toast && <Toast message={toast} onClose={() => setToast('')} />}
@@ -3225,6 +3239,8 @@ function ChannelsView({
       apiKeyConfigured: false,
       apiKeyPreview: '',
       timeoutMs: '120000',
+      responseHeadersTimeoutMs: '',
+      streamIdleTimeoutMs: '',
       maxConcurrency: '100',
       enabled: false
     });
@@ -3243,6 +3259,8 @@ function ChannelsView({
       apiKeyConfigured: channel.apiKeyConfigured,
       apiKeyPreview: channel.apiKeyPreview || '',
       timeoutMs: String(channel.timeoutMs || 120000),
+      responseHeadersTimeoutMs: String(channel.responseHeadersTimeoutMs || ''),
+      streamIdleTimeoutMs: String(channel.streamIdleTimeoutMs || ''),
       maxConcurrency: String(channel.maxConcurrency || 0),
       enabled: channel.status !== 'Paused'
     });
@@ -3347,9 +3365,15 @@ function ChannelsView({
               <section className="admin-fields">
                 <h3>{zh ? '运行设置' : 'Runtime settings'}</h3>
                 <div className="form-grid">
-                  {form.type !== 'mock' && <label>{t('Timeout ms')}
+                  {form.type !== 'mock' && <><label>{zh ? '单次上游总时限（毫秒）' : 'Overall upstream timeout (ms)'}
                     <Input type="number" min="1000" step="1000" value={form.timeoutMs} onChange={(event) => updateForm({ timeoutMs: event.target.value })} />
-                  </label>}
+                  </label>
+                    <label>{zh ? '等待响应头（毫秒）' : 'Wait for response headers (ms)'}
+                      <Input type="number" min="0" max="600000" placeholder={zh ? '仅使用总时限' : 'Overall timeout only'} value={form.responseHeadersTimeoutMs} onChange={e => updateForm({ responseHeadersTimeoutMs: e.target.value })} />
+                    </label>
+                    <label>{zh ? '流中无数据时限（毫秒）' : 'Stream idle timeout (ms)'}
+                      <Input type="number" min="0" max="600000" placeholder={zh ? '仅使用总时限' : 'Overall timeout only'} value={form.streamIdleTimeoutMs} onChange={e => updateForm({ streamIdleTimeoutMs: e.target.value })} />
+                    </label></>}
                   <label>{t('Max concurrency')}
                     <Input type="number" min="0" step="1" value={form.maxConcurrency} onChange={(event) => updateForm({ maxConcurrency: event.target.value })} />
                   </label>
@@ -3790,6 +3814,7 @@ function GroupModelMappings({
     provider: '',
     upstreamModel: '',
     endpoints: 'chat,responses',
+    supportsImageInput: false,
     saasEnabled: false,
     description: ''
   });
@@ -3818,6 +3843,7 @@ function GroupModelMappings({
       provider: groupChannels[0]?.id || '',
       upstreamModel: '',
       endpoints: 'chat,responses',
+      supportsImageInput: false,
       saasEnabled: false,
       description: ''
     });
@@ -3832,6 +3858,7 @@ function GroupModelMappings({
       provider: model.provider,
       upstreamModel: model.upstreamModel,
       saasEnabled: model.saasEnabled === true,
+      supportsImageInput: model.supportsImageInput === true,
       endpoints: (model.endpoints || ['chat']).join(','),
       description: model.description || ''
     });
@@ -3862,6 +3889,7 @@ function GroupModelMappings({
           upstreamModel: form.upstreamModel,
           enabled: true,
           endpoints: form.endpoints.split(',').map((item) => item.trim()).filter(Boolean),
+          supportsImageInput: form.supportsImageInput,
           saasEnabled: form.saasEnabled,
           description: form.description
         }
@@ -3949,6 +3977,8 @@ function GroupModelMappings({
           <label>{t('Endpoint types')}<Input value={form.endpoints} onChange={e => setForm({ ...form, endpoints:e.target.value })} placeholder="chat,responses"/></label>
           <label className="console-field-wide">{t('Description')}<Input value={form.description} onChange={e => setForm({ ...form, description:e.target.value })}/></label>
         </div>
+        <label className="console-option"><Checkbox checked={form.supportsImageInput}
+          onCheckedChange={checked => setForm({ ...form, supportsImageInput: checked === true })}/><span>{zh ? '此映射的所有上游均支持图片输入（发布到 Codex 模型目录）' : 'All routes accept image input (publish to Codex catalog)'}</span></label>
         <label className="console-option"><Checkbox checked={form.saasEnabled}
           onCheckedChange={(checked) => setForm({ ...form, saasEnabled:checked })}/><span>{t('Available to registered users')}</span></label>
             {editorError && <p role="alert" className="work-notice">{editorError}</p>}
@@ -4270,24 +4300,26 @@ function emptyPricingForm(currency = 'USD'): PricingFormState {
   };
 }
 
-function ChargeReviews() {
+function ChargeReviews({ reviewId }: { reviewId?: string }) {
   const askConfirmation = useConfirmation();
   const { language } = useI18n();
   const zh = language === 'zh';
-  type Review = { id: string; model: string; created: string; owner: string };
+  type Review = { id: string; requestId?: string; model: string; created: string; owner: string; username?: string; reservedCny: string };
   const [rows, setRows] = useState<Review[]>([]);
   const [selected, setSelected] = useState<Review>();
   const [amount, setAmount] = useState('');
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const [isOpen, setIsOpen] = useState(false);
+  const [isOpen, setIsOpen] = useState(Boolean(reviewId));
+  const [loaded, setLoaded] = useState(false);
 
   async function refresh() {
     setBusy(true); setMessage('');
     try {
       const res = await gatewayRequest<{ data: Review[] }>('/admin/payments/reviews');
       setRows(res.data || []);
+      setLoaded(true);
     } catch (e) {
       setMessage((e as Error).message);
     } finally {
@@ -4295,10 +4327,25 @@ function ChargeReviews() {
     }
   }
 
+  useEffect(() => {
+    let live = true;
+    void refresh();
+    if (reviewId) {
+      gatewayRequest<{ data: Review[] }>('/admin/payments/reviews?id=' + encodeURIComponent(reviewId))
+        .then(({ data }) => {
+          if (!live) return;
+          if (data[0]) setSelected(data[0]);
+          else setMessage(zh ? '该笔调用已处理，请刷新日志。' : 'This charge has already been processed.');
+        })
+        .catch(e => { if (live) setMessage(e.message); });
+    }
+    return () => { live = false; };
+  }, [reviewId]);
+
   const toggleOpen = () => {
     const next = !isOpen;
     setIsOpen(next);
-    if (next) void refresh();
+    if (next && !busy) void refresh();
   };
 
   async function settle(event: FormEvent) {
@@ -4334,11 +4381,11 @@ function ChargeReviews() {
               </span>
               {rows.length > 0 ? (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                  {zh ? `${rows.length} 笔待核对` : `${rows.length} pending`}
+                  {zh ? `${rows.length}${rows.length === 100 ? '+' : ''} 笔待核对` : `${rows.length}${rows.length === 100 ? '+' : ''} pending`}
                 </span>
               ) : (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-muted text-muted-foreground">
-                  {zh ? '0 笔待核对' : '0 pending'}
+                  {loaded ? (zh ? '0 笔待核对' : '0 pending') : '—'}
                 </span>
               )}
             </div>
@@ -4411,7 +4458,7 @@ function ChargeReviews() {
                     </TableCell>
                     <TableCell>
                       <code className="text-xs font-mono text-muted-foreground select-all">
-                        {row.id}
+                        {row.requestId || '—'}
                       </code>
                     </TableCell>
                     <TableCell className="text-right">
@@ -4443,10 +4490,11 @@ function ChargeReviews() {
           closeLabel={zh ? '关闭' : 'Close'}
           busy={busy}
           onClose={() => setSelected(undefined)}
-          description={`${selected.model} · ${selected.id}`}
+          description={`${selected.username || selected.owner} · ${selected.model} · ${selected.requestId || selected.id}`}
         >
           <form className={dialogForm} onSubmit={settle}>
             <div data-slot="dialog-body" className={dialogBody}>
+              <p>{zh ? '本笔预留金额' : 'Reserved for this request'} ¥{selected.reservedCny}</p>
               <div className="form-grid">
                 <label>
                   {zh ? '实核金额（元）' : 'Verified amount (CNY)'}
@@ -4474,7 +4522,7 @@ function ChargeReviews() {
   );
 }
 
-function BillingView() {
+function BillingView({ reviewId }: { reviewId?: string }) {
   const { t, language } = useI18n();
   const askConfirmation = useConfirmation();
   const zh = language === 'zh';
@@ -4662,7 +4710,7 @@ function BillingView() {
         <span>{t('Estimates use the price recorded for each request. Streamed token usage depends on what the upstream reports.')}</span>
       </div>
 
-      <ChargeReviews />
+      <ChargeReviews reviewId={reviewId} />
 
       <div className="dashboard-grid billing-dashboard">
         <Card as="section" className="panel">

@@ -943,7 +943,7 @@ function authenticate(req, { admin = false, allowAdminSession = false } = {}) {
       }
       const rate = checkRateLimit(sessionAuth.key);
       if (!rate.ok) {
-        return { ok: false, status: 429, error: `Rate limit exceeded. Retry after ${rate.retryAfterSeconds}s.` };
+        return { ok: false, status: 429, retryAfterSeconds: rate.retryAfterSeconds, error: `Rate limit exceeded. Retry after ${rate.retryAfterSeconds}s.` };
       }
       return sessionAuth;
     }
@@ -961,7 +961,7 @@ function authenticate(req, { admin = false, allowAdminSession = false } = {}) {
   }
   const rate = checkRateLimit(key);
   if (!rate.ok) {
-    return { ok: false, status: 429, error: `Rate limit exceeded. Retry after ${rate.retryAfterSeconds}s.` };
+    return { ok: false, status: 429, retryAfterSeconds: rate.retryAfterSeconds, error: `Rate limit exceeded. Retry after ${rate.retryAfterSeconds}s.` };
   }
   key.lastUsedAt = new Date().toISOString();
   return { ok: true, key };
@@ -974,7 +974,7 @@ async function authenticateProxy(req, options = {}) {
   const record = await (await walletStore()).accounts.apiKey(credential.token);
   if (!record) return {ok:false,status:401,error:'Invalid API key.'};
   const rate = checkRateLimit({id: 'account-' + record.owner, perMinute: 60});
-  if (!rate.ok) return {ok:false,status:429,error:'User rate limit exceeded.'};
+  if (!rate.ok) return {ok:false,status:429,retryAfterSeconds:rate.retryAfterSeconds,error:'User rate limit exceeded.'};
   return {ok:true,key:{id:record.id,accountId:record.owner,username:record.username,modelGroup:record.modelGroup,walletId:'user/'+record.owner,role:'service',prepaid:true}};
 }
 
@@ -1005,14 +1005,18 @@ function checkRateLimit(key) {
 
 async function readRawBody(req, limit = Infinity) {
   const maxBytes = Math.min(limit, Number(config.security?.maxBodyBytes || 26_214_400));
+  const declared = Number(req.headers['content-length']);
+  function tooLarge(bytes) {
+    return Object.assign(httpError(413, `Request body too large: ${bytes} bytes received or declared, maximum ${maxBytes} bytes. Reduce attachments or conversation history.`),
+      { bodySize: { bytes, maxBytes, source: 'gateway' } });
+  }
+  if (declared > maxBytes) throw tooLarge(declared);
   const chunks = [];
   let total = 0;
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     total += chunk.length;
     if (total > maxBytes) {
-      const error = new Error(`Request body too large. Max ${maxBytes} bytes.`);
-      error.status = 413;
-      throw error;
+      throw tooLarge(total);
     }
     chunks.push(chunk);
   }
@@ -1637,6 +1641,9 @@ function normalizeModelInput(alias, body, existing = {}) {
     saasEnabled: body.saasEnabled === undefined ? existing.saasEnabled === true : body.saasEnabled === true,
     endpoints: normalizeEndpoints(body.endpoints, existing.endpoints || ['chat'])
   };
+  if (body.supportsImageInput !== undefined && typeof body.supportsImageInput !== 'boolean')
+    throw httpError(400, 'supportsImageInput must be a boolean');
+  model.supportsImageInput = body.supportsImageInput ?? existing.supportsImageInput ?? false;
   if (fallbacks.length) {
     model.fallbacks = fallbacks;
   }
@@ -1809,6 +1816,9 @@ function normalizeProviderInput(id, body, existing = {}) {
   }
   provider.headers = normalizeHeaders(body.headers !== undefined ? body.headers : existing.headers);
   provider.timeoutMs = normalizeTimeout(body.timeoutMs, existing.timeoutMs ?? 120_000);
+  for (const field of ['responseHeadersTimeoutMs', 'streamIdleTimeoutMs']) {
+    provider[field] = normalizeNonNegativeInteger(body[field], existing[field] ?? 0, field, 600_000);
+  }
   return provider;
 }
 
@@ -2830,7 +2840,7 @@ function sanitizeSseEvent(lines, alias, onPayload) {
   return fields.join('\n');
 }
 
-function createProxyStreamSanitizer(alias, onPayload) {
+function createProxyStreamSanitizer(alias, onPayload, onChunk) {
   const decoder = new StringDecoder('utf8');
   let pending = '';
   let eventLines = [];
@@ -2870,6 +2880,7 @@ function createProxyStreamSanitizer(alias, onPayload) {
   return new Transform({
     transform(chunk, encoding, callback) {
       try {
+        onChunk?.();
         callback(null, processText(decoder.write(chunk)));
       } catch (error) {
         callback(error);
@@ -2885,7 +2896,7 @@ function createProxyStreamSanitizer(alias, onPayload) {
   });
 }
 
-async function forwardPrepaidResponsesStream(stream, sanitizer, res, clientSignal, upstreamTimeout) {
+async function forwardPrepaidStream(stream, sanitizer, res, clientSignal, upstreamTimeout) {
   await pipeline(stream, sanitizer, async (chunks, { signal }) => {
     const writeSignal = AbortSignal.any([signal, clientSignal, upstreamTimeout]);
     for await (const chunk of chunks) {
@@ -2908,15 +2919,20 @@ async function forwardPrepaidResponsesStream(stream, sanitizer, res, clientSigna
 async function handleProxy(req, res, url, auth) {
   const started = Date.now();
   const requestId = req.headers['x-request-id'] || randomUUID();
+  res.setHeader('x-request-id', requestId);
   const endpointKind = classifyEndpoint(url.pathname);
   const clientAbort = new AbortController();
   const { signal } = clientAbort;
   let abortUpstreamOnClose;
+  let disconnectedAt;
+  let stopWaitingForUsage;
   const onClose = () => {
     if (!res.writableFinished) {
+      disconnectedAt = new Date().toISOString();
       const reason = httpError(499, 'Client disconnected.');
       clientAbort.abort(reason);
       abortUpstreamOnClose?.abort(reason);
+      stopWaitingForUsage?.();
     }
   };
   res.once('close', onClose);
@@ -2994,7 +3010,7 @@ async function handleProxy(req, res, url, auth) {
       const maxDuration = candidates.reduce((ms, c) => ms + normalizeTimeout(c.providerConfig.timeoutMs,120000)
         + Number(config.limits?.queueTimeoutMs || 0), 60000);
       const required = prepaidAdmission(tariff, endpointKind, proxyBody);
-      debitId = await (await walletStore()).begin(auth.key.walletId, priceModel, maxDuration, version, required);
+      debitId = await (await walletStore()).begin(auth.key.walletId, priceModel, maxDuration, version, required, requestId);
       logEntry.billingId = debitId;
       logEntry.priceVersion = version;
     }
@@ -3004,6 +3020,13 @@ async function handleProxy(req, res, url, auth) {
       const provider = candidate.providerConfig;
       let providerRelease = () => undefined;
       let upstreamTimeout;
+      let stageTimer;
+      let drainTimer;
+      const stageAbort = new AbortController();
+      function armStageTimeout(ms, stage) {
+        clearTimeout(stageTimer);
+        if (ms > 0) stageTimer = setTimeout(() => stageAbort.abort(httpError(504, stage + ' timeout')), ms);
+      }
       let streamedUsage;
       const attempt = {
         provider: candidate.provider,
@@ -3054,7 +3077,8 @@ async function handleProxy(req, res, url, auth) {
           throw httpError(502, `Provider API key missing. Set ${provider.apiKeyEnv || 'provider.apiKey'} for ${candidate.provider}.`);
         }
 
-        upstreamTimeout = AbortSignal.timeout(normalizeTimeout(provider.timeoutMs, 120_000));
+        upstreamTimeout = AbortSignal.any([stageAbort.signal, AbortSignal.timeout(normalizeTimeout(provider.timeoutMs, 120_000))]);
+        armStageTimeout(provider.responseHeadersTimeoutMs, 'Upstream response headers');
         abortUpstreamOnClose = new AbortController();
         const upstream = await fetch(buildUpstreamUrl(provider, url.pathname, url.search), {
           method: req.method,
@@ -3065,6 +3089,7 @@ async function handleProxy(req, res, url, auth) {
         });
 
         attempt.status = upstream.status;
+        clearTimeout(stageTimer);
         const canFailover = hasNextCandidate && shouldFailoverStatus(upstream.status);
         if (canFailover) {
           attempt.retryable = true;
@@ -3088,8 +3113,12 @@ async function handleProxy(req, res, url, auth) {
           } else {
             logEntry.error = `Upstream returned HTTP ${upstream.status}`;
           }
+          if (upstream.status === 429 && upstream.headers.has('retry-after')) {
+            res.setHeader('retry-after', upstream.headers.get('retry-after'));
+          }
           sendJson(res, upstream.status, {
             error: 'Upstream request failed.',
+            ...(upstream.status === 413 && { code: 'request_body_too_large', source: 'upstream', retryable: false }),
             request_id: requestId
           }, { 'x-request-id': requestId, 'x-jetlink-model-alias': alias });
           return;
@@ -3102,6 +3131,7 @@ async function handleProxy(req, res, url, auth) {
           const isSse = contentType.toLowerCase().includes('text/event-stream');
           if (isSse || (proxyBody.stream && !contentType.toLowerCase().includes('json'))) {
             const stream = Readable.fromWeb(upstream.body);
+            armStageTimeout(provider.streamIdleTimeoutMs, 'Upstream stream idle');
             if (isSse) {
               const sanitizer = createProxyStreamSanitizer(alias, (payload) => {
                 if (payload?.type === 'message_start') {
@@ -3109,16 +3139,20 @@ async function handleProxy(req, res, url, auth) {
                 } else if (payload?.type === 'message_delta' && streamedUsage && payload.usage?.output_tokens !== undefined) {
                   streamedUsage.outputTokens = Number(payload.usage.output_tokens);
                   streamedUsage.totalTokens = streamedUsage.inputTokens + streamedUsage.outputTokens;
-                } else {
+                } else if (endpointKind !== 'responses' || typeof payload?.type !== 'string' || !payload.type.startsWith('response.') ||
+                  ['response.completed', 'response.incomplete', 'response.failed'].includes(payload.type)) {
                   const reportedUsage = extractUsageFromPayload(payload);
                   if (reportedUsage) streamedUsage = reportedUsage;
                 }
-              });
+              }, () => armStageTimeout(provider.streamIdleTimeoutMs, 'Upstream stream idle'));
               res.setHeader('x-accel-buffering', 'no');
               res.flushHeaders();
-              if (debitId && endpointKind === 'responses') {
+              if (debitId && (endpointKind === 'responses' || endpointKind === 'chat')) {
                 abortUpstreamOnClose = undefined;
-                await forwardPrepaidResponsesStream(stream, sanitizer, res, signal, upstreamTimeout);
+                stopWaitingForUsage = () => {
+                  drainTimer = setTimeout(() => stageAbort.abort(httpError(499, 'Client disconnected; usage collection expired')), 15_000);
+                };
+                await forwardPrepaidStream(stream, sanitizer, res, signal, upstreamTimeout);
                 if (signal.aborted) {
                   logEntry.status = 499;
                   logEntry.error = signal.reason.message;
@@ -3127,6 +3161,7 @@ async function handleProxy(req, res, url, auth) {
                 await pipeline(stream, sanitizer, res);
               }
             } else {
+              if (provider.streamIdleTimeoutMs) stream.on('data', () => armStageTimeout(provider.streamIdleTimeoutMs, 'Upstream stream idle'));
               await pipeline(stream, res);
             }
             applyUsageAccounting(logEntry, alias, streamedUsage, buildBillableUsage({
@@ -3161,8 +3196,8 @@ async function handleProxy(req, res, url, auth) {
       } catch (error) {
         const clientDisconnected = signal.aborted
           && (!res.headersSent || error.code === 'ERR_STREAM_PREMATURE_CLOSE' || error === signal.reason || error.name === 'AbortError');
-        attempt.status = upstreamTimeout?.aborted ? 504 : clientDisconnected ? 499 : statusFromProxyError(error);
-        attempt.error = error.message;
+        attempt.status = upstreamTimeout?.aborted ? (upstreamTimeout.reason?.status ?? 504) : clientDisconnected ? 499 : statusFromProxyError(error);
+        attempt.error = upstreamTimeout?.aborted ? upstreamTimeout.reason.message : error.message;
         const canFailover = !signal.aborted && !res.headersSent && !res.destroyed
           && hasNextCandidate && (error.retryable || shouldFailoverError(error));
         attempt.retryable = canFailover;
@@ -3174,7 +3209,7 @@ async function handleProxy(req, res, url, auth) {
         };
         if (!canFailover) {
           logEntry.status = attempt.status;
-          logEntry.error = error.message;
+          logEntry.error = attempt.error;
           if (streamedUsage) {
             applyUsageAccounting(logEntry, alias, streamedUsage, buildBillableUsage({
               endpointKind,
@@ -3185,10 +3220,20 @@ async function handleProxy(req, res, url, auth) {
           }
           if (res.destroyed || signal.aborted) return;
           if (res.headersSent) {
-            res.destroy();
+            if (String(res.getHeader('content-type')).includes('text/event-stream') && ['responses', 'chat'].includes(endpointKind)) {
+              const code = attempt.status === 504 ? 'upstream_timeout' : 'upstream_stream_error';
+              const message = 'Upstream stream interrupted.';
+              const event = endpointKind === 'responses'
+                ? { type: 'error', code, message, param: null, request_id: requestId }
+                : { error: { code, message }, choices: [{ index: 0, delta: {}, finish_reason: 'error' }], request_id: requestId };
+              res.end(`${endpointKind === 'responses' ? 'event: error\n' : ''}data: ${JSON.stringify(event)}\n\n`);
+            } else {
+              res.destroy();
+            }
             return;
           }
           res.removeHeader('content-disposition');
+          if (error.retryAfterSeconds) res.setHeader('retry-after', String(error.retryAfterSeconds));
           sendJson(res, attempt.status, {
             error: 'Upstream request failed.',
             request_id: requestId,
@@ -3197,6 +3242,9 @@ async function handleProxy(req, res, url, auth) {
           return;
         }
       } finally {
+        clearTimeout(stageTimer);
+        clearTimeout(drainTimer);
+        stopWaitingForUsage = undefined;
         abortUpstreamOnClose = undefined;
         providerRelease();
         attempt.durationMs = Date.now() - attemptStarted;
@@ -3213,13 +3261,18 @@ async function handleProxy(req, res, url, auth) {
     }, { 'x-request-id': requestId, 'x-jetlink-model-alias': logEntry.modelAlias || '' });
   } catch (error) {
     logEntry.error = error.message;
+    if (error.bodySize) logEntry.bodySize = error.bodySize;
     const status = signal.aborted ? 499 : error.status || 500;
     logEntry.status = status;
     if (res.destroyed || signal.aborted) return;
     if (!res.headersSent) {
+      if (error.retryAfterSeconds) res.setHeader('retry-after', String(error.retryAfterSeconds));
       sendJson(res, status, {
         error: status >= 500 ? 'Internal gateway error.' : error.message,
-        request_id: requestId
+        request_id: requestId,
+        ...(error.funds && { code: 'insufficient_available_balance', retryable: false, ...error.funds }),
+        ...(error.bodySize && { code: 'request_body_too_large', retryable: false, ...error.bodySize }),
+        ...(error.retryAfterSeconds && { code: 'concurrency_limited', retryable: true, retry_after: error.retryAfterSeconds })
       });
     } else {
       res.destroy();
@@ -3230,9 +3283,11 @@ async function handleProxy(req, res, url, auth) {
     requestRelease();
     if (debitId) {
       try {
+        if (disconnectedAt) logEntry.disconnectedAt = disconnectedAt;
+        logEntry.settlementAt = new Date().toISOString();
         const charge = startedResponse ? usageCharge(tariff, logEntry.usage, actualImages) : 0n;
         logEntry.chargedCny = await (await walletStore()).settle(debitId, charge, {
-          requestId, status: logEntry.status, usage: logEntry.usage, images: actualImages
+          requestId, status: logEntry.status, usage: logEntry.usage, images: actualImages, disconnectedAt
         });
       } catch (error) {
         console.error('Wallet settlement pending', debitId, error.message);
@@ -3404,8 +3459,10 @@ async function requestLogPage(params, keyFilter, customer = false) {
       priceVersion: entry.priceVersion || state?.version
     };
     if (!customer) return enrichLogWithBilling(log);
-    const { requestId, time, apiKeyId, endpoint, status, durationMs, modelAlias, usage, chargedCny, billingState, priceVersion } = log;
-    return { requestId, time, apiKeyId, endpoint, status, durationMs, modelAlias, usage, chargedCny, billingState, priceVersion };
+    const { requestId, time, apiKeyId, endpoint, status, durationMs, modelAlias, usage, chargedCny, billingState, priceVersion,
+      disconnectedAt, settlementAt } = log;
+    return { requestId, time, apiKeyId, endpoint, status, durationMs, modelAlias, usage, chargedCny, billingState, priceVersion,
+      disconnectedAt, settlementAt };
   });
   return { data, total: filtered.length, page, limit };
 }
@@ -3896,14 +3953,22 @@ function codexModelCatalog(key) {
     truncation_policy: { mode: 'tokens', limit: 10_000 },
     experimental_supported_tools: [],
     base_instructions: 'You are a coding assistant. Help the user with their software development tasks.',
-    input_modalities: ['text']
+    input_modalities: config.models[model.id]?.supportsImageInput ? ['text', 'image'] : ['text']
   }));
+}
+
+function sendProxyAuthError(req, res, auth) {
+  const requestId = req.headers['x-request-id'] || randomUUID();
+  if (auth.retryAfterSeconds) res.setHeader('retry-after', String(auth.retryAfterSeconds));
+  sendJson(res, auth.status, { error: auth.error, request_id: requestId,
+    ...(auth.retryAfterSeconds && { code: 'rate_limited', retryable: true, retry_after: auth.retryAfterSeconds })
+  }, { 'x-request-id': requestId });
 }
 
 async function handleModels(req, res, url) {
   const auth = await authenticateProxy(req);
   if (!auth.ok) {
-    sendJson(res, auth.status, { error: auth.error });
+    sendProxyAuthError(req, res, auth);
     return;
   }
   if (url.pathname === '/v1/codex/models') {
@@ -4175,7 +4240,7 @@ async function handleAdmin(req, res, url) {
   if (url.pathname === '/admin/payments/reviews') {
     const store = await walletStore();
     if (req.method === 'GET') {
-      sendJson(res, 200, { data: await store.reviews() });
+      sendJson(res, 200, { data: await store.reviews(url.searchParams.get('id')) });
       return;
     }
     if (req.method === 'POST') {
@@ -5040,7 +5105,7 @@ async function routeRequest(req, res) {
     if (url.pathname.startsWith('/v1/')) {
       const auth = await authenticateProxy(req, { allowAdminSession: true });
       if (!auth.ok) {
-        sendJson(res, auth.status, { error: auth.error });
+        sendProxyAuthError(req, res, auth);
         return;
       }
       await handleProxy(req, res, url, auth);
