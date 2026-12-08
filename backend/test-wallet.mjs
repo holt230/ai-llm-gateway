@@ -12,9 +12,9 @@ import { CNY_PRICES, parseYuan, usageCharge, yuanString } from './cny-prices.mjs
 
 assert.equal(
   yuanString(usageCharge(CNY_PRICES['gpt-6.2-sol'], { inputTokens: 272001, outputTokens: 1, cacheReadTokens: 1 }, 0)),
-  '0.2720038'
+  '2.1760308'
 );
-assert.equal(usageCharge(CNY_PRICES['gpt-image-2'], null, 2), parseYuan('0.125', 3));
+assert.equal(usageCharge(CNY_PRICES['gpt-image-2'], null, 2), parseYuan('1.00'));
 assert.equal(parseYuan('0.001'), null);
 assert.equal(parseYuan('1e3'), null);
 const temp = await mkdtemp(join(tmpdir(), 'gateway-wallet-'));
@@ -268,12 +268,12 @@ try {
     [a.id]
   );
   await ok(api('/v1/responses', alice, { model: 'demo', input: 'hi' }));
-  await wait(async () => (await account(alice)).balance === '5.89925');
+  await wait(async () => (await account(alice)).balance === '5.894');
   const streaming = await api('/v1/chat/completions', alice, { model: 'demo', stream: true, messages: [] });
   assert.equal(streaming.status, 200);
   assert.equal((await api('/v1/responses', alice, { model: 'demo', input: 'hi' })).status, 409);
   await streaming.text();
-  await wait(async () => (await account(alice)).balance === '5.898745');
+  await wait(async () => (await account(alice)).balance === '5.88992');
   assert.equal((await api('/v1/responses', alice, { model: 'demo', input: 'error' })).status, 503);
   await ok(api('/v1/responses', alice, { model: 'demo', input: 'missing' }));
   const review = await wait(async () => (await ok(api('/admin/payments/reviews', admin))).data[0]);
@@ -282,7 +282,7 @@ try {
   await stop();
   await start();
   assert.equal((await ok(confirm(a.id, '123456789012'))).repeated, true);
-  assert.equal((await account(alice)).balance, '5.898745');
+  assert.equal((await account(alice)).balance, '5.88992');
 
   const interrupted = await api('/v1/responses', alice, { model: 'demo', stream: true, input: 'disconnect after output' });
   assert.equal(interrupted.status, 200);
@@ -300,8 +300,8 @@ try {
   const interruptedLog = await wait(async () => (await ok(api('/admin/requests?q=' + interruptedId, admin))).data[0]);
   assert.equal(interruptedLog.status, 499);
   assert.equal(interruptedLog.billingState, 'settled');
-  assert.equal(interruptedLog.chargedCny, '0.00075');
-  assert.equal((await account(alice)).balance, '5.897995');
+  assert.equal(interruptedLog.chargedCny, '0.006');
+  assert.equal((await account(alice)).balance, '5.88392');
   await ok(api('/v1/responses', alice, { model: 'demo', input: 'retry after disconnect' }));
 
   async function userApi(path, cookie, body, method) {
@@ -383,10 +383,10 @@ try {
   assert.equal((await account(otherKey.secret)).balance, '0.00');
   assert.equal((await ok(userApi('wallet', otherCookie))).orders.length, 0);
   await ok(api('/v1/responses', firstKey.secret, { model: 'demo', input: 'hi' }));
-  await wait(async () => (await account(secondKey.secret)).balance === '5.89925');
+  await wait(async () => (await account(secondKey.secret)).balance === '5.894');
   const usagePath = 'wallet/usage?days=7';
   const recentUsage = await ok(userApi(usagePath, cookie));
-  assert.deepEqual(recentUsage.totals, { inputTokens: 1000, outputTokens: 100, chargedCny: '0.00075' });
+  assert.deepEqual(recentUsage.totals, { inputTokens: 1000, outputTokens: 100, chargedCny: '0.006' });
   assert.equal(recentUsage.series.length, 7);
   assert.equal((await userApi(usagePath)).status, 401);
   assert.equal((await userApi('wallet/usage?days=8', cookie)).status, 400);
@@ -408,7 +408,7 @@ try {
   await stop();
   await start();
   assert.equal((await ok(userApi('me', session))).user.id, user.id);
-  assert.equal((await ok(userApi('wallet', session))).balance, '5.89925');
+  assert.equal((await ok(userApi('wallet', session))).balance, '5.894');
   const replacedKey = await ok(userApi('keys/' + firstKey.id + '/rotate', session, {}));
   assert.equal(replacedKey.id, firstKey.id);
   assert.equal(replacedKey.modelGroup, firstKey.modelGroup);
@@ -806,7 +806,7 @@ try {
 
   const budgetKey = await ok(api('/admin/api-keys', admin, { name: 'Budget fixture', role: 'service', prepaid: true }));
   const budgetOrder = await order(budgetKey.secret);
-  await ok(channelApi('confirm', 'POST', admin, { orderId: budgetOrder.id, amount: '0.01', transactionId: '20261120123456789001' }));
+  await ok(channelApi('confirm', 'POST', admin, { orderId: budgetOrder.id, amount: '0.08', transactionId: '20261120123456789001' }));
   const priorCalls = upstreamCalls;
   assert.equal((await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request' })).status, 402);
   assert.equal((await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request', max_output_tokens: 32769 })).status, 400);
@@ -817,7 +817,7 @@ try {
     tools: [{ type: 'namespace', name: 'bad', tools: [{ type: 'web_search' }] }]
   })).status, 422);
   assert.equal(upstreamCalls, priorCalls);
-  assert.equal((await account(budgetKey.secret)).balance, '0.01');
+  assert.equal((await account(budgetKey.secret)).balance, '0.08');
   await ok(api('/v1/responses', budgetKey.secret, {
     model: 'demo',
     input: 'small request',
@@ -832,7 +832,7 @@ try {
     ]
   }));
   assert.equal(lastUpstreamBody.max_output_tokens, 128);
-  await wait(async () => (await account(budgetKey.secret)).balance === '0.00925');
+  await wait(async () => (await account(budgetKey.secret)).balance === '0.074');
   assert.equal((await api('/v1/responses', budgetKey.secret, {
     model: 'demo',
     input: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'AA==', format: 'wav' } }] }],
@@ -851,7 +851,7 @@ try {
     }],
     max_output_tokens: 64
   }));
-  await wait(async () => (await account(budgetKey.secret)).balance === '0.0085');
+  await wait(async () => (await account(budgetKey.secret)).balance === '0.068');
   // Remote image URLs with many images still trigger budget protection instead of under-quoting.
   assert.equal((await api('/v1/chat/completions', budgetKey.secret, {
     model: 'demo',
@@ -897,13 +897,13 @@ try {
   await configure('models/studio-image', { provider: 'tests', upstreamModel: 'gpt-image-2', endpoints: ['images'], saasEnabled: true });
   const catalog = await ok(fetch(base + '/payments/info?usable=true'));
   assert.ok(catalog.models.some(model => model.id === 'studio-image' && model.endpoints.includes('images')));
-  assert.equal(catalog.prices['studio-image'].image, 0.125);
+  assert.equal(catalog.prices['studio-image'].image, 1);
   const imageKey = await ok(userApi('keys', statsCookie, { name: 'Image fixture' }));
   const balanceBeforeImage = parseYuan((await account(imageKey.secret)).balance, 10);
   const imageRequest = { model: 'studio-image', prompt: 'coast at dusk', size: '1536x1024', n: 1 };
   const firstImage = await ok(api('/v1/images/generations', imageKey.secret, imageRequest));
   assert.deepEqual(lastImageCall, { ...imageRequest, model: 'gpt-image-2' });
-  await wait(async () => parseYuan((await account(imageKey.secret)).balance, 10) === balanceBeforeImage - parseYuan('0.125', 10));
+  await wait(async () => parseYuan((await account(imageKey.secret)).balance, 10) === balanceBeforeImage - parseYuan('1.00', 10));
   const sourceImage = Buffer.from(firstImage.data[0].b64_json, 'base64');
   const editOptions = { ...imageRequest, prompt: 'keep the subject and soften the light' };
   const form = new FormData();
@@ -914,9 +914,9 @@ try {
   }));
   assert.ok(editedImage.data[0].b64_json);
   assert.deepEqual(lastImageCall, { ...editOptions, model: 'gpt-image-2', image: sourceImage });
-  await wait(async () => parseYuan((await account(imageKey.secret)).balance, 10) === balanceBeforeImage - parseYuan('0.25', 10));
+  await wait(async () => parseYuan((await account(imageKey.secret)).balance, 10) === balanceBeforeImage - parseYuan('2.00', 10));
   const imageCharges = (await ok(userApi('wallet', statsCookie))).charges.filter(row => row.model === 'gpt-image-2');
-  assert.deepEqual(imageCharges.map(row => row.amount), ['0.125', '0.125']);
+  assert.deepEqual(imageCharges.map(row => row.amount), ['1.00', '1.00']);
   console.log('Image studio passed: customer generation, multipart editing, and one wallet charge per request');
 } finally {
   await stop();

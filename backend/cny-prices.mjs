@@ -1,7 +1,7 @@
-// CNY prices displayed at https://codexzh.com/models on 2026-11-19.
+// Default CNY prices scaled to ¥2.00 per $1 OpenAI standard API face value (~3.0x off official, 10% cache read).
 // Token price columns are yuan per million. One ledger unit is 10^-10 yuan.
-export const PRICE_DATE = '2026-11-19';
-export const PRICE_VERSION = `codexzh-cny-${PRICE_DATE}`;
+export const PRICE_DATE = '2026-12-08';
+export const PRICE_VERSION = `wormhole-cny-${PRICE_DATE}`;
 export const YUAN = 10_000_000_000n;
 // The order amount is stored in a signed PostgreSQL INTEGER.
 export const MAX_TOPUP_FEN = 2_147_483_647;
@@ -10,31 +10,31 @@ function tier(input, read, write, output) {
   return { input, read, write, output };
 }
 
-const sol = tier(0.5, 0.025, 0.625, 2.5);
-const solLong = tier(1, 0.05, 1.25, 3.75);
-const astra = tier(2, 0.1, 2.5, 10);
-const astraLong = tier(4, 0.2, 5, 15);
-const sol6 = tier(0.5, 0.05, 0.625, 2.5);
-const sol56 = tier(1, 0.1, 1.25, 5);
-const astra6 = tier(2.5, 0.25, 3.13, 12.5);
-const grok = tier(0.5, 0.125, null, 1.5);
+const sol = tier(4, 0.4, 5, 20);
+const solLong = tier(8, 0.8, 10, 30);
+const astra = tier(16, 1.6, 20, 80);
+const astraLong = tier(32, 3.2, 40, 120);
+const sol6 = tier(4, 0.4, 5, 20);
+const sol56 = tier(8, 0.8, 10, 40);
+const astra6 = tier(20, 2, 25, 100);
+const grok = tier(4, 1, null, 12);
 
 export const CNY_PRICES = Object.fromEntries(
   [
     [['gpt-6.2-sol', 'cc-gpt-6.2-sol', 'gpt-6.1-sol', 'cc-gpt-6.1-sol'], sol, solLong],
     [['gpt-6.2-astra', 'cc-gpt-6.2-astra'], astra, astraLong],
-    [['gpt-6.1-terra'], tier(0.25, 0.0125, 0.3125, 1.25), tier(0.5, 0.025, 0.625, 1.88)],
+    [['gpt-6.1-terra'], tier(2, 0.2, 2.5, 10), tier(4, 0.4, 5, 15)],
     [['gpt-6-astra', 'cc-gpt-6-astra'], astra6],
-    [['gpt-6-sol'], sol6, tier(1, 0.1, 1.25, 3.75)],
+    [['gpt-6-sol'], sol6, solLong],
     [['cc-gpt-6-sol'], sol6],
-    [['gpt-5.6-sol'], sol56, tier(2, 0.2, 2.5, 7.5)],
+    [['gpt-5.6-sol'], sol56, tier(16, 1.6, 20, 60)],
     [['cc-gpt-5.6-sol'], sol56],
-    [['gpt-5.6-terra'], tier(0.5, 0.05, 0.625, 3), tier(1, 0.1, 1.25, 4.5)],
+    [['gpt-5.6-terra'], tier(4, 0.4, 5, 24), tier(8, 0.8, 10, 36)],
     [['grok-4.6', 'grok-4.7', 'cc-grok-4.6', 'cc-grok-4.7'], grok],
-    [['codex-auto-review'], tier(1.25, 0.125, null, 7.5)]
+    [['codex-auto-review'], tier(10, 1, null, 60)]
   ].flatMap(([models, standard, long]) => models.map((id) => [id, { standard, long }]))
 );
-for (const id of ['gpt-image-2', 'gpt-image-2.5']) CNY_PRICES[id] = { image: 0.125 };
+for (const id of ['gpt-image-2', 'gpt-image-2.5']) CNY_PRICES[id] = { image: 1 };
 
 // Reference for the UI comparison only; billing uses CNY_PRICES and runtime overrides.
 // OpenAI Standard, short context, USD per million uncached input / output tokens.
