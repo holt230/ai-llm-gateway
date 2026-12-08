@@ -2032,10 +2032,36 @@ const PREPAID_PROXY_PATHS = new Set(['/v1/chat/completions', '/v1/messages', '/v
   '/v1/images/generations', '/v1/images/edits', '/v1/images/variations']);
 const DEFAULT_PREPAID_OUTPUT_TOKENS = 4096;
 const MAX_PREPAID_OUTPUT_TOKENS = 32768;
-const PREPAID_MEDIA_TYPES = new Set(['image', 'image_url', 'input_image', 'input_audio', 'audio', 'audio_url', 'video', 'input_video',
-  'file', 'input_file', 'document']);
+const PREPAID_IMAGE_TYPES = new Set(['image', 'image_url', 'input_image']);
+const PREPAID_FILE_TYPES = new Set(['file', 'input_file', 'document']);
+const PREPAID_AUDIO_VIDEO_TYPES = new Set(['input_audio', 'audio', 'audio_url', 'video', 'input_video']);
+const PREPAID_TOKENS_PER_IMAGE = 4096;
+const PREPAID_TOKENS_PER_FILE = 4096;
+const PREPAID_FILE_BYTES_PER_TOKEN = 64;
 const PREPAID_CLIENT_TOOL_TYPES = new Set(['function', 'custom', 'local_shell', 'shell', 'apply_patch', 'tool_search']);
 const PREPAID_SCHEMA_SKIP_KEYS = new Set(['parameters', 'input_schema', 'schema', 'metadata']);
+
+function inlineImagePayloadBytes(value) {
+  if (typeof value.image_url === 'string' && value.image_url.startsWith('data:')) {
+    return Buffer.byteLength(value.image_url, 'utf8');
+  }
+  if (typeof value.image_url?.url === 'string' && value.image_url.url.startsWith('data:')) {
+    return Buffer.byteLength(value.image_url.url, 'utf8');
+  }
+  if (value.source?.type === 'base64' && typeof value.source.data === 'string') {
+    return Buffer.byteLength(value.source.data, 'utf8');
+  }
+  return 0;
+}
+
+function inlineFilePayloadBytes(value) {
+  if (typeof value.file_data === 'string') return Buffer.byteLength(value.file_data, 'utf8');
+  if (typeof value.file?.file_data === 'string') return Buffer.byteLength(value.file.file_data, 'utf8');
+  if (value.source?.type === 'base64' && typeof value.source.data === 'string') {
+    return Buffer.byteLength(value.source.data, 'utf8');
+  }
+  return 0;
+}
 
 function prepaidToolAllowed(tool, depth = 0) {
   if (!tool || typeof tool !== 'object') return false;
@@ -2059,10 +2085,22 @@ function prepaidAdmission(tariff, endpointKind, proxyBody) {
   }
   const queue = [{ value: body, inSchema: false }];
   let frames = 0;
+  let inlineBinaryBytes = 0;
+  let mediaTokens = 0;
   while (queue.length) {
     const { value, inSchema } = queue.pop();
     if (!value || typeof value !== 'object') continue;
-    if (!inSchema && PREPAID_MEDIA_TYPES.has(value.type)) throw httpError(422, '预付费 Token 接口暂不支持图片、音频或文件输入');
+    if (!inSchema && PREPAID_AUDIO_VIDEO_TYPES.has(value.type)) {
+      throw httpError(422, '预付费 Token 接口暂不支持音频或视频输入');
+    }
+    if (!inSchema && PREPAID_IMAGE_TYPES.has(value.type)) {
+      inlineBinaryBytes += inlineImagePayloadBytes(value);
+      mediaTokens += PREPAID_TOKENS_PER_IMAGE;
+    } else if (!inSchema && PREPAID_FILE_TYPES.has(value.type)) {
+      const fileBytes = inlineFilePayloadBytes(value);
+      inlineBinaryBytes += fileBytes;
+      mediaTokens += Math.max(PREPAID_TOKENS_PER_FILE, Math.ceil(fileBytes / PREPAID_FILE_BYTES_PER_TOKEN));
+    }
     if (!Array.isArray(value)) frames += 1;
     for (const [key, child] of Object.entries(value)) {
       if (child && typeof child === 'object') {
@@ -2086,8 +2124,10 @@ function prepaidAdmission(tariff, endpointKind, proxyBody) {
     body[field] = perChoice;
     output = choices * perChoice;
   }
-  // Quote conservatively from request bytes plus framing. Actual settlement still uses reported usage.
-  const input = Buffer.byteLength(JSON.stringify(body), 'utf8') + 256 + frames * 16;
+  // Quote conservatively from non-binary request bytes plus framing and per-image/file token floors.
+  // Actual settlement still uses reported usage.
+  const textBytes = Math.max(0, Buffer.byteLength(JSON.stringify(body), 'utf8') - inlineBinaryBytes);
+  const input = textBytes + 256 + frames * 16 + mediaTokens;
   return prepaidBudget(tariff, input, output);
 }
 

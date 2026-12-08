@@ -833,6 +833,31 @@ try {
   }));
   assert.equal(lastUpstreamBody.max_output_tokens, 128);
   await wait(async () => (await account(budgetKey.secret)).balance === '0.00925');
+  assert.equal((await api('/v1/responses', budgetKey.secret, {
+    model: 'demo',
+    input: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'AA==', format: 'wav' } }] }],
+    max_output_tokens: 128
+  })).status, 422);
+  // Base64 image & file payloads should not inflate text token quote, while still reserving per-media floors.
+  await ok(api('/v1/responses', budgetKey.secret, {
+    model: 'demo',
+    input: [{
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'What is in this screenshot and file?' },
+        { type: 'input_image', image_url: 'data:image/png;base64,' + 'A'.repeat(24000) },
+        { type: 'input_file', filename: 'notes.pdf', file_data: 'data:application/pdf;base64,' + 'B'.repeat(24000) }
+      ]
+    }],
+    max_output_tokens: 64
+  }));
+  await wait(async () => (await account(budgetKey.secret)).balance === '0.0085');
+  // Remote image URLs with many images still trigger budget protection instead of under-quoting.
+  assert.equal((await api('/v1/chat/completions', budgetKey.secret, {
+    model: 'demo',
+    max_completion_tokens: 64,
+    messages: [{ role: 'user', content: Array.from({ length: 12 }, (_, i) => ({ type: 'image_url', image_url: { url: `https://example.com/${i}.png` } })) }]
+  })).status, 402);
   await ok(api('/v1/chat/completions', alice, { model: 'demo', messages: [] }));
   assert.equal(lastUpstreamBody.max_completion_tokens, 4096);
   console.log('Prepaid budget tests passed: insufficient balance stops before upstream; explicit and default output limits forwarded');
