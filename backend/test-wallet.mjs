@@ -33,11 +33,22 @@ previous.exec(`
 previous.close();
 let reservations = await openWalletStore(null, reservationFile);
 try {
-  const reserve = (amount, id) => reservations.begin('alice', 'demo', 1000, 'test', parseYuan(amount), id);
+  const reserve = async (amount, requestId) => {
+    const { id } = await reservations.begin('alice', 'demo', 1000, 'test', [{ required: parseYuan(amount) }], requestId);
+    return id;
+  };
   assert.equal((await reservations.summary('alice')).available, '0.00');
   assert.equal((await reservations.reviews())[0].requestId, 'old-request');
   await assert.rejects(reserve('0.01', 'blocked'), { status: 402 });
   await reservations.settle('legacy', 0n, { reason: 'verified waiver' }, true);
+  const budgets = [
+    { maxOutputTokens: 25_000, required: parseYuan('0.60') },
+    { maxOutputTokens: 4096, required: parseYuan('0.40') }
+  ];
+  const chosen = await Promise.all(['a', 'b'].map(requestId => reservations.begin('alice', 'demo', 1000, 'test', budgets, requestId)));
+  assert.deepEqual(chosen.map(budget => budget.maxOutputTokens).sort((a, b) => a - b), [4096, 25_000]);
+  assert.equal((await reservations.summary('alice')).available, '0.00');
+  for (const { id } of chosen) await reservations.settle(id, 0n, {});
   const race = await Promise.allSettled([reserve('0.60', 'first'), reserve('0.60', 'second')]);
   assert.deepEqual(race.map(r => r.status).sort(), ['fulfilled','rejected']);
   assert.equal(race.find(r => r.status === 'rejected').reason.funds.availableCny, '0.40');
@@ -315,6 +326,7 @@ try {
     [a.id]
   );
   await ok(api('/v1/responses', alice, { model: 'demo', input: 'hi' }));
+  assert.equal(lastUpstreamBody.max_output_tokens, 25_000);
   await wait(async () => (await account(alice)).balance === '5.894');
   const streaming = await api('/v1/chat/completions', alice, { model: 'demo', stream: true, messages: [] });
   assert.equal(streaming.status, 200);
@@ -930,6 +942,15 @@ try {
   })).status, 402);
   await ok(api('/v1/chat/completions', alice, { model: 'demo', messages: [] }));
   assert.equal(lastUpstreamBody.max_completion_tokens, 4096);
+  const smallBudgetOrder = await order(budgetKey.secret);
+  await ok(channelApi('confirm', 'POST', admin, { orderId: smallBudgetOrder.id, amount: '0.04', transactionId: '20261120123456789007' }));
+  const adaptive = await api('/v1/responses', budgetKey.secret, { model: 'demo', input: 'small request' });
+  await ok(adaptive);
+  assert.equal(lastUpstreamBody.max_output_tokens, 4096);
+  const adaptiveId = adaptive.headers.get('x-request-id');
+  const adaptiveLog = await wait(async () => (await ok(api('/admin/requests?q=' + adaptiveId, admin))).data[0]);
+  assert.equal(adaptiveLog.maxOutputTokens, 4096);
+  assert.equal(adaptiveLog.chargedCny, '0.006');
   console.log('Prepaid budget tests passed: insufficient balance stops before upstream; explicit and default output limits forwarded');
 
   const statsReg = await userApi('register', null, { username: 'wallet_stats_fixture', password: 'wallet-stats-test-password' });

@@ -2041,6 +2041,7 @@ function modelVisibleToKey(key, alias, model) {
 const PREPAID_PROXY_PATHS = new Set(['/v1/chat/completions', '/v1/messages', '/v1/responses', '/v1/embeddings',
   '/v1/images/generations', '/v1/images/edits', '/v1/images/variations']);
 const DEFAULT_PREPAID_OUTPUT_TOKENS = 4096;
+const DEFAULT_RESPONSES_OUTPUT_BUDGETS = [25_000, 16_384, 8192, DEFAULT_PREPAID_OUTPUT_TOKENS];
 const MAX_PREPAID_OUTPUT_TOKENS = 32768;
 const PREPAID_IMAGE_TYPES = new Set(['image', 'image_url', 'input_image']);
 const PREPAID_FILE_TYPES = new Set(['file', 'input_file', 'document']);
@@ -2086,7 +2087,7 @@ function prepaidToolAllowed(tool, depth = 0) {
 }
 
 function prepaidAdmission(tariff, endpointKind, proxyBody) {
-  if (tariff.image) return prepaidBudget(tariff, 0, 0);
+  if (tariff.image) return [{ required: prepaidBudget(tariff, 0, 0) }];
   if (proxyBody.kind !== 'json') throw httpError(422, '预付费 Token 接口暂不支持附件上传');
   const body = proxyBody.requestBody;
   if ((Array.isArray(body.modalities) && body.modalities.includes('audio')) || body.audio || accountRequestReferencesSharedResource(body) ||
@@ -2120,6 +2121,7 @@ function prepaidAdmission(tariff, endpointKind, proxyBody) {
   }
 
   let output = 0;
+  let responsesOutputBudgets;
   if (endpointKind !== 'embeddings') {
     const field = endpointKind === 'responses' ? 'max_output_tokens'
       : endpointKind === 'chat' && body.max_tokens === undefined ? 'max_completion_tokens' : 'max_tokens';
@@ -2131,6 +2133,9 @@ function prepaidAdmission(tariff, endpointKind, proxyBody) {
     const choices = endpointKind === 'chat' && body.n !== undefined ? body.n : 1;
     if (!Number.isSafeInteger(choices) || choices < 1 || choices * perChoice > MAX_PREPAID_OUTPUT_TOKENS)
       throw httpError(400, `预付费单次请求的总输出上限不得超过 ${MAX_PREPAID_OUTPUT_TOKENS} Token`);
+    if (endpointKind === 'responses') {
+      responsesOutputBudgets = body[field] === undefined ? DEFAULT_RESPONSES_OUTPUT_BUDGETS : [perChoice];
+    }
     body[field] = perChoice;
     output = choices * perChoice;
   }
@@ -2138,7 +2143,14 @@ function prepaidAdmission(tariff, endpointKind, proxyBody) {
   // Actual settlement still uses reported usage.
   const textBytes = Math.max(0, Buffer.byteLength(JSON.stringify(body), 'utf8') - inlineBinaryBytes);
   const input = textBytes + 256 + frames * 16 + mediaTokens;
-  return prepaidBudget(tariff, input, output);
+  if (!responsesOutputBudgets) return [{ required: prepaidBudget(tariff, input, output) }];
+
+  // The request size above includes the field with its minimum value. Account for the extra digits at higher limits.
+  const digits = String(output).length;
+  return responsesOutputBudgets.map(maxOutputTokens => ({
+    maxOutputTokens,
+    required: prepaidBudget(tariff, input + String(maxOutputTokens).length - digits, maxOutputTokens)
+  }));
 }
 
 function accountRequestReferencesSharedResource(body) {
@@ -3009,8 +3021,13 @@ async function handleProxy(req, res, url, auth) {
       }
       const maxDuration = candidates.reduce((ms, c) => ms + normalizeTimeout(c.providerConfig.timeoutMs,120000)
         + Number(config.limits?.queueTimeoutMs || 0), 60000);
-      const required = prepaidAdmission(tariff, endpointKind, proxyBody);
-      debitId = await (await walletStore()).begin(auth.key.walletId, priceModel, maxDuration, version, required, requestId);
+      const budgets = prepaidAdmission(tariff, endpointKind, proxyBody);
+      const reservation = await (await walletStore()).begin(auth.key.walletId, priceModel, maxDuration, version, budgets, requestId);
+      debitId = reservation.id;
+      if (reservation.maxOutputTokens !== undefined) {
+        proxyBody.requestBody.max_output_tokens = reservation.maxOutputTokens;
+        logEntry.maxOutputTokens = reservation.maxOutputTokens;
+      }
       logEntry.billingId = debitId;
       logEntry.priceVersion = version;
     }
@@ -3459,9 +3476,9 @@ async function requestLogPage(params, keyFilter, customer = false) {
       priceVersion: entry.priceVersion || state?.version
     };
     if (!customer) return enrichLogWithBilling(log);
-    const { requestId, time, apiKeyId, endpoint, status, durationMs, modelAlias, usage, chargedCny, billingState, priceVersion,
+    const { requestId, time, apiKeyId, endpoint, status, durationMs, modelAlias, usage, maxOutputTokens, chargedCny, billingState, priceVersion,
       disconnectedAt, settlementAt } = log;
-    return { requestId, time, apiKeyId, endpoint, status, durationMs, modelAlias, usage, chargedCny, billingState, priceVersion,
+    return { requestId, time, apiKeyId, endpoint, status, durationMs, modelAlias, usage, maxOutputTokens, chargedCny, billingState, priceVersion,
       disconnectedAt, settlementAt };
   });
   return { data, total: filtered.length, page, limit };

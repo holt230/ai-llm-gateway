@@ -357,12 +357,14 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
         throw error;
       }
     },
-    async begin(owner, model, deadlineMs, version = PRICE_VERSION, minimum = 0n, requestId) {
+    async begin(owner, model, deadlineMs, version = PRICE_VERSION, budgets = [{ required: 0n }], requestId) {
       return transaction(async (q) => {
         const balance = await wallet(q, owner);
         const available = balance - await reservedFunds(q, owner);
-        if (available <= 0n || available < minimum) {
-          const funds = { availableCny: yuanString(available), requiredCny: yuanString(minimum) };
+        // Budgets are ordered by preference. Choose and reserve under the same wallet lock.
+        const budget = budgets.find(({ required }) => required <= available);
+        if (available <= 0n || !budget) {
+          const funds = { availableCny: yuanString(available), requiredCny: yuanString(budgets.at(-1).required) };
           throw Object.assign(paymentError(402, `可用余额 ¥${funds.availableCny}，本次预计需预留 ¥${funds.requiredCny}。请降低输出上限、等待其他调用结算或充值。`), { funds });
         }
         const id = randomUUID();
@@ -378,11 +380,11 @@ export async function openWalletStore(pool, file, space = 'default', userKeyCode
             now(),
             new Date(Date.now() + deadlineMs).toISOString(),
             available.toString(),
-            minimum.toString(),
+            budget.required.toString(),
             JSON.stringify({ requestId })
           ]
         );
-        return id;
+        return { id, maxOutputTokens: budget.maxOutputTokens };
       });
     },
     async settle(id, actual, detail, manual = false) {

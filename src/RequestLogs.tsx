@@ -19,6 +19,7 @@ type Entry = {
   endpoint?: string;
   status: number;
   durationMs: number;
+  maxOutputTokens?: number;
   usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
   chargedCny?: string | null;
   billingState?: string;
@@ -301,6 +302,7 @@ export function RequestLogs({ base, english, admin = false, onReview }: { base: 
           {[
             [t('用户名', 'Username'), admin ? selected.username : undefined],
             [t('接口', 'Endpoint'), selected.endpoint],
+            [t('输出 Token 上限', 'Output token limit'), selected.maxOutputTokens?.toLocaleString(locale)],
             [t('错误原因', 'Error'), admin ? selected.error : undefined],
             [t('客户端断开', 'Client disconnected'), selected.disconnectedAt && new Date(selected.disconnectedAt).toLocaleString(locale)],
             [t('结算处理时间', 'Settlement processed'), selected.settlementAt && new Date(selected.settlementAt).toLocaleString(locale)],
